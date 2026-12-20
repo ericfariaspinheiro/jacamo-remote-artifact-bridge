@@ -1,9 +1,8 @@
 import axios from "axios"
 import type { Tweet } from "../types/Tweet.js"
 
-const USER_TWEETS_URL = "https://api.twitterapi.io/twitter/user/last_tweets"
-const TWEET_REPLIES_URL_V2 = "https://api.twitterapi.io/twitter/tweet/replies/v2"
-
+const DEFAULT_ORIGIN = "https://api.twitterapi.io"
+const POST_LIMIT = 3
 const REQUEST_DELAY_MS = 7000
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -13,15 +12,28 @@ type CollectionResult = {
   replies: Tweet[]
 }
 
-let cache: {
-  username: string
-  data: CollectionResult
-} | null = null
-
 export class TweetCollectorService {
   private apiKey: string
+  private origin = DEFAULT_ORIGIN
+  private cache: { username: string; data: CollectionResult } | null = null
 
   constructor() {
+    const origin = process.env.X_READ_ORIGIN?.trim()
+    const key = process.env.X_READ_KEY?.trim()
+    if (origin || key) {
+      if (!key || !origin || !URL.canParse(origin)) {
+        throw new Error("Set both X_READ_ORIGIN and X_READ_KEY")
+      }
+      const url = new URL(origin)
+      if (url.protocol !== "https:" || url.pathname !== "/" ||
+          url.username || url.password || url.search || url.hash) {
+        throw new Error("X_READ_ORIGIN must be a trusted HTTPS origin without a path")
+      }
+      this.origin = url.origin
+      this.apiKey = key
+      return
+    }
+
     const apiKey = process.env.TWITTER_API_KEY
 
     if (!apiKey) {
@@ -32,19 +44,20 @@ export class TweetCollectorService {
   }
 
   async perceive(username: string): Promise<CollectionResult> {
-    if (cache && cache.username === username) {
+    if (this.cache?.username === username) {
       console.log(`Using cached Twitter data for ${username}`)
-      return cache.data
+      return this.cache.data
     }
 
     try {
-      const tweetResponse = await axios.get(USER_TWEETS_URL, {
+      const tweetResponse = await axios.get(`${this.origin}/twitter/user/last_tweets`, {
+        maxRedirects: 0,
         headers: {
           "X-API-Key": this.apiKey,
         },
         params: {
           userName: username,
-          limit: 3,
+          limit: POST_LIMIT,
         },
       })
 
@@ -54,7 +67,7 @@ export class TweetCollectorService {
         return { tweet: null, replies: [] }
       }
 
-      for (const rawTweet of tweets) {
+      for (const rawTweet of tweets.slice(0, POST_LIMIT)) {
         const tweet: Tweet = {
           id: String(rawTweet.id ?? ""),
           text: this.cleanTweetText(rawTweet.text ?? ""),
@@ -72,7 +85,8 @@ export class TweetCollectorService {
 
         await sleep(REQUEST_DELAY_MS)
 
-        const repliesResponse = await axios.get(TWEET_REPLIES_URL_V2, {
+        const repliesResponse = await axios.get(`${this.origin}/twitter/tweet/replies/v2`, {
+          maxRedirects: 0,
           headers: {
             "X-API-Key": this.apiKey,
           },
@@ -105,7 +119,7 @@ export class TweetCollectorService {
         if (replies.length > 0) {
           const result = { tweet, replies }
 
-          cache = {
+          this.cache = {
             username,
             data: result,
           }
@@ -121,10 +135,11 @@ export class TweetCollectorService {
           console.log("Twitter API rate limit reached")
         }
 
-        console.log(
-          "Twitter API error:",
-          error.response?.data ?? error.message
-        )
+        if (error.response?.status === 410) {
+          console.log("Twitter endpoint retired (410). Check X_READ_ORIGIN and X_READ_KEY")
+        } else {
+          console.log("Twitter API error:", error.response?.status ?? error.code)
+        }
       } else {
         console.log("Unknown Twitter collector error:", error)
       }
